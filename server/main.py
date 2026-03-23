@@ -3,6 +3,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
 from pydantic import BaseModel
 from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
+import uuid
+from datetime import datetime, timedelta
 
 app = FastAPI(title="Factory Inventory Management System")
 
@@ -119,6 +121,20 @@ class CreatePurchaseOrderRequest(BaseModel):
     unit_cost: float
     expected_delivery_date: str
     notes: Optional[str] = None
+
+class RestockingOrderItem(BaseModel):
+    id: str
+    sku: str
+    name: str
+    category: str
+    warehouse: str
+    unit_cost: float
+    quantity_to_order: int
+    total_cost: float
+
+class SubmitRestockingOrderRequest(BaseModel):
+    items: List[RestockingOrderItem]
+    budget: float
 
 # API endpoints
 @app.get("/")
@@ -303,6 +319,96 @@ def get_monthly_trends():
     result = list(months.values())
     result.sort(key=lambda x: x['month'])
     return result
+
+@app.get("/api/restocking/recommendations")
+def get_restocking_recommendations(budget: float = 10000):
+    """Return inventory items below reorder point, ranked by deficit, fitting within budget."""
+    below_reorder = [
+        item for item in inventory_items
+        if item['quantity_on_hand'] <= item['reorder_point']
+    ]
+    # Most critical items first (largest deficit)
+    below_reorder.sort(
+        key=lambda x: x['reorder_point'] - x['quantity_on_hand'],
+        reverse=True
+    )
+
+    recommendations = []
+    remaining_budget = budget
+
+    for item in below_reorder:
+        # Order enough units to bring stock back up to the reorder point level
+        qty_to_order = item['reorder_point'] - item['quantity_on_hand']
+        cost = round(qty_to_order * item['unit_cost'], 2)
+
+        if cost <= remaining_budget:
+            recommendations.append({
+                'id': item['id'],
+                'sku': item['sku'],
+                'name': item['name'],
+                'category': item['category'],
+                'warehouse': item['warehouse'],
+                'quantity_on_hand': item['quantity_on_hand'],
+                'reorder_point': item['reorder_point'],
+                'unit_cost': item['unit_cost'],
+                'quantity_to_order': qty_to_order,
+                'total_cost': cost,
+                'deficit': item['reorder_point'] - item['quantity_on_hand']
+            })
+            remaining_budget -= cost
+
+    return {
+        'recommendations': recommendations,
+        'total_cost': round(budget - remaining_budget, 2),
+        'remaining_budget': round(remaining_budget, 2),
+        'items_count': len(recommendations)
+    }
+
+
+@app.post("/api/restocking/orders")
+def submit_restocking_order(request: SubmitRestockingOrderRequest):
+    """Submit a restocking order. Adds it to the orders list with a 7-day delivery lead time."""
+    if not request.items:
+        raise HTTPException(status_code=400, detail="No items in restocking order")
+
+    order_id = str(uuid.uuid4())
+    order_date = datetime.now().strftime('%Y-%m-%d')
+    expected_delivery = (datetime.now() + timedelta(days=7)).strftime('%Y-%m-%d')
+
+    # Use "Multiple" for warehouse/category when items span several
+    warehouses = list({item.warehouse for item in request.items})
+    categories = list({item.category for item in request.items})
+    warehouse = warehouses[0] if len(warehouses) == 1 else "Multiple"
+    category = categories[0] if len(categories) == 1 else "Multiple"
+
+    total_value = round(sum(item.total_cost for item in request.items), 2)
+
+    order = {
+        "id": order_id,
+        "order_number": f"RST-{order_id[:6].upper()}",
+        "customer": "Internal Restocking",
+        "items": [
+            {
+                "name": item.name,
+                "sku": item.sku,
+                "quantity": item.quantity_to_order,
+                "unit_price": item.unit_cost
+            }
+            for item in request.items
+        ],
+        "status": "Submitted",
+        "order_date": order_date,
+        "expected_delivery": expected_delivery,
+        "total_value": total_value,
+        "warehouse": warehouse,
+        "category": category
+    }
+
+    # Append to in-memory orders so GET /api/orders includes it
+    orders.append(order)
+
+    return order
+
 
 if __name__ == "__main__":
     import uvicorn
